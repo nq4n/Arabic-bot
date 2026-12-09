@@ -8,11 +8,15 @@ const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
 const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const openRouterKey = Deno.env.get("OPENROUTER_API_KEY")!;
 
-const PRIMARY_MODEL = Deno.env.get("AI_EVAL_MODEL") || "qwen/qwen3.8-omni-flash";
-const FALLBACK_MODEL = Deno.env.get("AI_FALLBACK_MODEL") || "qwen/qwen3.7-flash";
+// Reliable, widely-available OpenRouter models (multiple providers so one
+// outage doesn't break grading). All handle Arabic + JSON well. Override any
+// of them via env vars without redeploying.
+const PRIMARY_MODEL = Deno.env.get("AI_EVAL_MODEL") || "google/gemini-2.0-flash-001";
+const FALLBACK_MODEL = Deno.env.get("AI_FALLBACK_MODEL") || "openai/gpt-4o-mini";
 // Extra fallbacks tried only after the first two fail. Comma-separated, env-overridable.
 const EXTRA_FALLBACKS = (
-  Deno.env.get("AI_EXTRA_FALLBACKS") || "qwen/qwen3.8-flash,qwen/qwen3-30b-a3b-instruct-2507"
+  Deno.env.get("AI_EXTRA_FALLBACKS") ||
+  "anthropic/claude-3.5-haiku,qwen/qwen-2.5-72b-instruct,meta-llama/llama-3.3-70b-instruct"
 )
   .split(",")
   .map((m) => m.trim())
@@ -20,7 +24,12 @@ const EXTRA_FALLBACKS = (
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 // How long to wait for a single OpenRouter call before giving up and retrying.
-const REQUEST_TIMEOUT_MS = 60000;
+const REQUEST_TIMEOUT_MS = 30000;
+// Hard ceiling for the WHOLE request. Supabase kills a function at ~150s with
+// an opaque 546, which the client sees as a mysterious failure. We stop trying
+// well before that and return a clear JSON error (with the real upstream reason)
+// so grading never hangs for minutes and the student gets a prompt retry.
+const TOTAL_BUDGET_MS = 100000;
 // Statuses worth retrying on the SAME model (transient congestion / infra).
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
@@ -61,12 +70,19 @@ const json = (body: unknown, status = 200) =>
 
 async function callOpenRouter(messages: unknown, temperature: number) {
   const models = buildModelChain();
-  const maxAttempts = 4;
+  const maxAttempts = 2;
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
   let lastError = "failed";
   let lastStatus = 0;
 
   for (const model of models) {
+    if (Date.now() >= deadline) break;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      // Stop before Supabase's hard kill so we can return a real error.
+      if (Date.now() >= deadline) {
+        lastError = lastError === "failed" ? "timeout/budget" : lastError;
+        return { error: lastError, status: lastStatus };
+      }
       let res: Response;
       try {
         res = await fetchWithTimeout(
@@ -115,8 +131,11 @@ async function callOpenRouter(messages: unknown, temperature: number) {
 
       if (res.status === 429) {
         const retryAfter = res.headers.get("retry-after");
-        const delay = retryAfter ? parseInt(retryAfter) * 1000 : backoff(attempt);
-        await sleep(delay);
+        const wanted = retryAfter ? parseInt(retryAfter) * 1000 : backoff(attempt);
+        // Never wait past our budget; if it's too long, move to the next model.
+        const remaining = deadline - Date.now();
+        if (wanted >= remaining) break;
+        await sleep(wanted);
         continue;
       }
 
